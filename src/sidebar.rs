@@ -3,6 +3,7 @@
 use crate::app::{App, LeftTab, OriginTo, SelMode, SelectTool};
 use crate::viewport::ModalKind;
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Stroke};
+use glam::Vec3;
 use pixelmesh::icons::Icon;
 use pixelmesh::mesh::{Mesh, UvOp};
 
@@ -520,30 +521,47 @@ impl App {
             ui.label(RichText::new("Mirrors across the origin (orange ring).").size(10.5).color(MUTED));
         }
 
-        // Array: the object repeated in a row.
-        let (old_count, old_offset) = (self.objects[active].array_count, self.objects[active].array_offset);
-        let (mut count, mut offset) = (old_count, old_offset);
+        // Array: the object repeated, each copy moved, turned and resized a step further.
+        let obj = &self.objects[active];
+        let old = (obj.array_count, obj.array_offset, obj.array_rotation, obj.array_scale, obj.array_relative);
+        let (mut count, mut offset, mut rotation, mut scale, mut relative) = old;
         let mut started = false;
+        let mut reset = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Array").color(MUTED)).on_hover_text("Repeat the active object in a row: fences, steps, runs of tiles. The copies update as you edit and are included when exporting. Apply turns them into ordinary geometry.");
-            let r = ui.add(egui::DragValue::new(&mut count).range(1..=512).suffix("×")).on_hover_text("How many in total (1 = off)");
+            ui.label(RichText::new("Array").color(MUTED)).on_hover_text("Repeat the active object: fences, steps, runs of tiles, rings of pillars. The copies update as you edit and are included when exporting. Apply turns them into ordinary geometry.");
+            let r = ui.add(egui::DragValue::new(&mut count).range(1..=512).suffix("×")).on_hover_text("How many in total, counting the original (1 = off)");
             started |= r.drag_started() || r.gained_focus();
+            if count > 1 {
+                let r = ui.checkbox(&mut relative, "Chain")
+                    .on_hover_text("Off: every copy is measured from the original, so the copies stay in a straight row while turning and resizing.\nOn: every copy is placed from the one before it, so the row itself bends and shrinks: Move 1 with Turn Y 30° makes a ring of 12, add Move Y for a spiral staircase.");
+                started |= r.clicked();
+                reset = ui.small_button("Reset").on_hover_text("Back to a plain row: no turn, no resize").clicked();
+            }
         });
         if count > 1 {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Step").color(MUTED)).on_hover_text("Distance from one copy to the next, along the object's own axes");
-                for (axis, label) in ["X ", "Y ", "Z "].into_iter().enumerate() {
-                    let r = ui.add(egui::DragValue::new(&mut offset[axis]).speed(0.01).prefix(label).max_decimals(3));
-                    started |= r.drag_started() || r.gained_focus();
-                }
-            });
+            let mut fields = |ui: &mut egui::Ui, label: &str, tip: &str, value: &mut Vec3, speed: f64, suffix: &str, range: std::ops::RangeInclusive<f32>| {
+                ui.horizontal(|ui| {
+                    ui.add_sized([34.0, 18.0], egui::Label::new(RichText::new(label).color(MUTED))).on_hover_text(tip);
+                    for (axis, prefix) in ["X ", "Y ", "Z "].into_iter().enumerate() {
+                        let r = ui.add(egui::DragValue::new(&mut value[axis]).speed(speed).range(range.clone()).prefix(prefix).suffix(suffix).max_decimals(3));
+                        started |= r.drag_started() || r.gained_focus();
+                    }
+                });
+            };
+            fields(ui, "Move", "Distance from one copy to the next, along the object's own axes", &mut offset, 0.01, "", -10_000.0..=10_000.0);
+            fields(ui, "Turn", "Angle from one copy to the next, about the object's own axes through its origin", &mut rotation, 0.5, "°", -360.0..=360.0);
+            fields(ui, "Size", "Size of each copy compared with the one before: 1 keeps it, 0.9 shrinks by a tenth each time", &mut scale, 0.005, "", 0.01..=100.0);
+        }
+        if reset {
+            started = true;
+            (rotation, scale, relative) = (Vec3::ZERO, Vec3::ONE, false);
         }
         if started {
             self.push_undo();
         }
-        if count != old_count || offset != old_offset {
-            self.objects[active].array_count = count;
-            self.objects[active].array_offset = offset;
+        if (count, offset, rotation, scale, relative) != old {
+            let obj = &mut self.objects[active];
+            (obj.array_count, obj.array_offset, obj.array_rotation, obj.array_scale, obj.array_relative) = (count, offset, rotation, scale, relative);
         }
     }
 

@@ -64,6 +64,19 @@ pub struct Object {
     /// ...each copy this far from the last, along the object's own axes.
     #[serde(default = "unit_x")]
     pub array_offset: Vec3,
+    /// Turn per copy, in degrees about the object's own axes.
+    #[serde(default)]
+    pub array_rotation: Vec3,
+    /// Size factor per copy.
+    #[serde(default = "ones")]
+    pub array_scale: Vec3,
+    /// Place each copy from the one before it instead of from the original.
+    #[serde(default)]
+    pub array_relative: bool,
+}
+
+fn ones() -> Vec3 {
+    Vec3::ONE
 }
 
 fn one() -> u32 {
@@ -76,7 +89,7 @@ fn unit_x() -> Vec3 {
 
 impl Object {
     pub fn new(name: impl Into<String>, mesh: Mesh) -> Self {
-        Object { name: name.into(), mesh, visible: true, origin: Vec3::ZERO, rotation: Vec3::ZERO, mirror: [false; 3], array_count: 1, array_offset: Vec3::X }
+        Object { name: name.into(), mesh, visible: true, origin: Vec3::ZERO, rotation: Vec3::ZERO, mirror: [false; 3], array_count: 1, array_offset: Vec3::X, array_rotation: Vec3::ZERO, array_scale: Vec3::ONE, array_relative: false }
     }
 
     pub fn has_mirror(&self) -> bool {
@@ -107,11 +120,29 @@ impl Object {
         }
         if self.has_array() {
             let unit = mesh.clone();
+            let step = self.array_step();
+            let inverse = q.inverse();
             for i in 1..self.array_count.min(512) {
-                mesh.append(&unit.clone().translated(q * self.array_offset * i as f32));
+                // Placed in the object's own axes, about its origin.
+                let place = pixelmesh::xform::array_copy(&step, i);
+                let mut copy = unit.clone();
+                for p in &mut copy.positions {
+                    *p = self.origin + q * place.transform_point3(inverse * (*p - self.origin));
+                }
+                mesh.append(&copy);
             }
         }
         std::borrow::Cow::Owned(mesh)
+    }
+
+    pub fn array_step(&self) -> pixelmesh::xform::ArrayStep {
+        pixelmesh::xform::ArrayStep {
+            offset: self.array_offset,
+            rotation: self.array_rotation,
+            // A zero or negative size would collapse the copies or turn them inside out.
+            scale: self.array_scale.max(Vec3::splat(0.01)),
+            relative: self.array_relative,
+        }
     }
 
     /// Changes whenever `display_mesh` would.
@@ -121,8 +152,8 @@ impl Object {
         if !self.has_modifiers() {
             return fp;
         }
-        let bits = self.mirror.iter().enumerate().fold(0u64, |b, (i, on)| b | (*on as u64) << i) | (self.array_count as u64) << 8;
-        [self.origin, self.rotation, self.array_offset].iter().flat_map(|v| v.to_array()).fold(mix(fp, bits + 1), |h, c| mix(h, c.to_bits() as u64))
+        let bits = self.mirror.iter().enumerate().fold(0u64, |b, (i, on)| b | (*on as u64) << i) | (self.array_count as u64) << 8 | (self.array_relative as u64) << 40;
+        [self.origin, self.rotation, self.array_offset, self.array_rotation, self.array_scale].iter().flat_map(|v| v.to_array()).fold(mix(fp, bits + 1), |h, c| mix(h, c.to_bits() as u64))
     }
 
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {

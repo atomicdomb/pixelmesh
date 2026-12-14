@@ -156,11 +156,30 @@ the same part of the texture.
 ## Array
 
 The Modifiers card also has **Array**: set the count above 1 and the active
-object is repeated in a row, each copy one **Step** further along the
-object's own axes. Fences, stairs and runs of tiles are one object plus a
-count. Like the mirror, the copies follow every edit, are tinted while you
-edit, are written into exported FBX files, and become ordinary geometry
-with **Apply**. Mirror and array can be combined (the mirror comes first).
+object is repeated. The count includes the original, so 4 means the
+original plus three copies. Three rows say how each copy differs from the
+one before, all measured along the object's own axes through its origin:
+
+- **Move**: distance from one copy to the next.
+- **Turn**: angle from one copy to the next, in degrees about X, Y and Z.
+- **Size**: size of each copy compared with the one before (1 keeps it,
+  0.9 shrinks by a tenth each time).
+
+**Chain** decides what "the one before" means:
+
+- Off: every copy is measured from the original. Copy 3 is moved 3 steps,
+  turned 3 times the angle and resized 3 times over, so the copies stay in
+  a straight row while they turn and taper. With Move at zero and only a
+  Turn, a mesh that sits away from its origin fans out round the origin.
+- On: every copy is placed from the previous one, so the row itself bends
+  and shrinks. Move X 1 with Turn Y 30 makes a ring of 12; add some Move Y
+  for a spiral staircase; add Size 0.93 and it tightens as it climbs.
+
+**Reset** goes back to a plain row. Like the mirror, the copies follow
+every edit, are tinted while you edit, are written into exported FBX files,
+and become ordinary geometry with **Apply**. Mirror and array can be
+combined (the mirror comes first). Projects saved before 0.2.3 open with
+their rows unchanged.
 
 ## Hiding objects
 
