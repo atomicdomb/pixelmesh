@@ -103,7 +103,7 @@ fn origin_and_rotation_survive_a_round_trip() {
     for p in &mut cube.positions {
         *p = origin + q * *p;
     }
-    let objects = [FbxObject { name: "Turned", mesh: &cube, origin, rotation }];
+    let objects = [FbxObject { name: "Turned", mesh: &cube, origin, rotation, rig: None }];
     let bytes = export_bytes(&objects, &FbxOptions { material_name: "Mat", scale: 1.0, texture: None });
     let back = import_bytes(&bytes, Path::new(".")).unwrap();
     let got = &back.objects[0];

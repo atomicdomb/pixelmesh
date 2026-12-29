@@ -73,6 +73,12 @@ pub struct Object {
     /// Place each copy from the one before it instead of from the original.
     #[serde(default)]
     pub array_relative: bool,
+    /// Skeleton, skin weights and animation clips.
+    #[serde(default)]
+    pub rig: pixelmesh::rig::Rig,
+    /// The pose the skeleton is shown in right now (empty = at rest). Not saved: it comes from the clips.
+    #[serde(skip)]
+    pub pose: Vec<pixelmesh::rig::Pose>,
 }
 
 fn ones() -> Vec3 {
@@ -89,7 +95,7 @@ fn unit_x() -> Vec3 {
 
 impl Object {
     pub fn new(name: impl Into<String>, mesh: Mesh) -> Self {
-        Object { name: name.into(), mesh, visible: true, origin: Vec3::ZERO, rotation: Vec3::ZERO, mirror: [false; 3], array_count: 1, array_offset: Vec3::X, array_rotation: Vec3::ZERO, array_scale: Vec3::ONE, array_relative: false }
+        Object { name: name.into(), mesh, visible: true, origin: Vec3::ZERO, rotation: Vec3::ZERO, mirror: [false; 3], array_count: 1, array_offset: Vec3::X, array_rotation: Vec3::ZERO, array_scale: Vec3::ONE, array_relative: false, rig: Default::default(), pose: Vec::new() }
     }
 
     pub fn has_mirror(&self) -> bool {
@@ -108,18 +114,52 @@ impl Object {
     /// The mesh as it is shown and exported: with the mirror and array modifiers applied.
     /// The object's own faces always come first, in their own order.
     pub fn display_mesh(&self) -> std::borrow::Cow<'_, Mesh> {
-        if !self.has_modifiers() {
+        let posed = self.is_posed();
+        if !self.has_modifiers() && !posed {
             return std::borrow::Cow::Borrowed(&self.mesh);
+        }
+        let (mut mesh, weights) = self.modified();
+        if posed {
+            // The mirrored and repeated copies are skinned too, each following its own bones.
+            mesh.positions = pixelmesh::rig::skin_points(&mesh.positions, &weights, &self.rig.skin_matrices(&self.pose));
+        }
+        std::borrow::Cow::Owned(mesh)
+    }
+
+    /// The plane left and right are measured from: through the origin, facing the object's own X axis.
+    /// The Mirror X modifier, "Mirror bones" and "Paste mirrored" all use it.
+    pub fn mirror_plane(&self) -> pixelmesh::rig::Mirror {
+        pixelmesh::rig::Mirror::new(self.origin, pixelmesh::xform::euler_quat(self.rotation) * Vec3::X)
+    }
+
+    /// The mesh at rest with the mirror and array modifiers applied, and the skin weights of
+    /// every vertex of it. A vertex made by Mirror X follows the bones of the other side
+    /// ("Arm.L" becomes "Arm.R", when there is such a bone); every other copy follows the
+    /// same bones as the vertex it was copied from.
+    pub fn modified(&self) -> (Mesh, Vec<pixelmesh::rig::Influences>) {
+        let rigged = !self.rig.is_empty();
+        let mut weights = if rigged { self.rig.weights.clone() } else { Vec::new() };
+        if rigged {
+            weights.resize(self.mesh.positions.len(), Vec::new());
         }
         let q = pixelmesh::xform::euler_quat(self.rotation);
         let mut mesh = self.mesh.clone();
-        for (axis, on) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().zip(self.mirror) {
+        for (i, (axis, on)) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().zip(self.mirror).enumerate() {
             if on {
-                mesh = mesh.mirrored(self.origin, q * axis, 1e-4);
+                let (mirrored, sources) = mesh.mirrored_map(self.origin, q * axis, 1e-4);
+                if rigged {
+                    let own = mesh.positions.len();
+                    weights = sources.iter().enumerate().map(|(v, &s)| {
+                        let w = &weights[s as usize];
+                        if v >= own && i == 0 { self.rig.swap_sides(w) } else { w.clone() }
+                    }).collect();
+                }
+                mesh = mirrored;
             }
         }
         if self.has_array() {
             let unit = mesh.clone();
+            let unit_weights = weights.clone();
             let step = self.array_step();
             let inverse = q.inverse();
             for i in 1..self.array_count.min(512) {
@@ -130,9 +170,15 @@ impl Object {
                     *p = self.origin + q * place.transform_point3(inverse * (*p - self.origin));
                 }
                 mesh.append(&copy);
+                weights.extend(unit_weights.iter().cloned());
             }
         }
-        std::borrow::Cow::Owned(mesh)
+        (mesh, weights)
+    }
+
+    /// True when the skeleton is in a pose that moves the mesh away from its rest shape.
+    pub fn is_posed(&self) -> bool {
+        !self.rig.is_empty() && self.pose.iter().any(|p| !p.is_rest())
     }
 
     pub fn array_step(&self) -> pixelmesh::xform::ArrayStep {
@@ -148,7 +194,16 @@ impl Object {
     /// Changes whenever `display_mesh` would.
     pub fn display_key(&self) -> u64 {
         use pixelmesh::mesh::mix;
-        let fp = self.mesh.fingerprint();
+        let mut fp = self.mesh.fingerprint();
+        if self.is_posed() {
+            let bits = |v: f32| v.to_bits() as u64;
+            fp = self.pose.iter().fold(mix(fp, 0x9053), |h, p| {
+                [p.pos.x, p.pos.y, p.pos.z, p.rot.x, p.rot.y, p.rot.z, p.rot.w, p.scale.x, p.scale.y, p.scale.z].iter().fold(h, |h, &c| mix(h, bits(c)))
+            });
+            // The weights and bone positions shape the result too.
+            fp = self.rig.bones.iter().fold(fp, |h, b| b.head.to_array().iter().fold(h, |h, &c| mix(h, bits(c))));
+            fp = mix(fp, self.rig.weights.iter().map(|w| w.iter().map(|x| x.0 as u64 * 31 + bits(x.1)).sum::<u64>()).fold(0u64, |h, x| h.wrapping_mul(1_000_003).wrapping_add(x)));
+        }
         if !self.has_modifiers() {
             return fp;
         }
@@ -319,6 +374,8 @@ pub struct App {
     /// See-through faces in the 3D view; edges and vertices behind them show and can be picked.
     pub xray: bool,
     pub knife: Option<crate::viewport::Knife>,
+    /// Rigging and animation state.
+    pub rig: crate::rig_ui::RigUi,
 }
 
 impl App {
@@ -407,6 +464,7 @@ impl App {
             clipboard_marker: None,
             xray: false,
             knife: None,
+            rig: Default::default(),
         };
         app.load_saved_palette();
         app.autosave.find_recovery();
@@ -455,7 +513,7 @@ impl App {
 
     /// True while a tool that follows the mouse is running; menus and panels are locked meanwhile.
     pub fn busy(&self) -> bool {
-        self.modal.is_some() || self.op.is_some() || self.loop_cut.is_some() || self.knife.is_some()
+        self.modal.is_some() || self.op.is_some() || self.loop_cut.is_some() || self.knife.is_some() || self.rig.dragging()
     }
 
     /// Mesh of the active object (an empty mesh when the scene has no objects).
@@ -558,10 +616,14 @@ impl App {
             self.status = "This object has no mirror or array to apply.".into();
             return;
         };
-        let baked = obj.display_mesh().into_owned();
+        // Baked at rest, with the weights of the copies, so a rigged object stays rigged.
+        let (baked, weights) = obj.modified();
         self.push_undo();
         let obj = &mut self.objects[self.active];
         obj.mesh = baked;
+        if !obj.rig.is_empty() {
+            obj.rig.weights = weights;
+        }
         obj.mirror = [false; 3];
         obj.array_count = 1;
         self.clear_selection();
@@ -1044,7 +1106,7 @@ impl App {
         let first_new = self.objects.len();
         for obj in imported.objects {
             let name = self.unique_name(&obj.name);
-            self.objects.push(Object { origin: obj.origin, rotation: obj.rotation, ..Object::new(name, obj.mesh) });
+            self.objects.push(Object { origin: obj.origin, rotation: obj.rotation, rig: obj.rig, ..Object::new(name, obj.mesh) });
         }
         let count = self.objects.len() - first_new;
         self.sel_mode = SelMode::Object;
@@ -1765,6 +1827,8 @@ impl eframe::App for App {
         }
         self.autosave_tick(&ctx);
         self.scene_dialogs(&ctx);
+        self.rig_sync();
+        self.rig_tick(&ctx);
 
         // Menus and tools are locked while a move / rotate / scale is in progress.
         let idle = !self.busy();
@@ -1794,6 +1858,9 @@ impl eframe::App for App {
                 })
             });
         }
+        if self.rig.mode == crate::rig_ui::RigMode::Pose {
+            egui::Panel::bottom("timeline").resizable(false).show(ui, |ui| ui.add_enabled_ui(idle, |ui| self.timeline_panel(ui)));
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.viewport(ui));
     }
 
@@ -1804,6 +1871,10 @@ impl eframe::App for App {
         let pressed = raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Tab, pressed: true, repeat: false, .. }));
         raw.events.retain(|e| !is_tab(e));
         if pressed && !self.busy() && !ctx.egui_wants_keyboard_input() {
+            // Tab out of a rig mode goes back to modelling the object.
+            if self.rig.mode != crate::rig_ui::RigMode::Off {
+                self.set_rig_mode(crate::rig_ui::RigMode::Off);
+            }
             self.toggle_edit_mode();
         }
     }

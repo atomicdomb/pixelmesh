@@ -1324,7 +1324,9 @@ impl App {
         // With "Paint on model" the left button paints, so there is nothing to select or drag.
         let painting = self.painting_on_model() && !was_busy;
         let mut paint_hover = None;
-        let gizmo_before = if self.show_gizmo && !self.busy() && !painting { self.gizmo(rect) } else { None };
+        // In a rig mode the mouse works on bones instead of the mesh.
+        let rigging = self.rig.mode != crate::rig_ui::RigMode::Off;
+        let gizmo_before = if self.show_gizmo && !self.busy() && !painting && !rigging { self.gizmo(rect) } else { None };
         let gizmo_kind = gizmo_before.as_ref().map(|g| g.kind);
         let over_gizmo = |p: Option<Pos2>| gizmo_before.as_ref().zip(p).and_then(|(g, p)| g.hit(p));
 
@@ -1350,6 +1352,9 @@ impl App {
         } else if self.knife.is_some() {
             preview = self.knife_step(ui, &resp, rect, mouse, keyboard_free);
             ui.ctx().request_repaint();
+        } else if rigging {
+            let view_key = resp.hovered() && keyboard_free && !self.rig.dragging() && self.view_keys(ui);
+            self.rig_viewport(ui, &resp, rect, mouse, mods, keyboard_free && !view_key, snap);
         } else if painting {
             if resp.hovered() && keyboard_free {
                 if !self.view_keys(ui) {
@@ -1434,7 +1439,7 @@ impl App {
         }
 
         // ---- right-click menu (not while a tool is running: there right-click cancels)
-        if !was_busy && !painting {
+        if !was_busy && !painting && !rigging {
             if resp.secondary_clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     self.pick_for_menu(rect, pos);
@@ -1456,9 +1461,11 @@ impl App {
         }
         self.draw_references(&painter, rect, true);
 
+        self.rig_overlay(&painter, rect);
+
         // ---- draw gizmo on top (recomputed so it follows the selection while dragging)
         let dragging = self.modal.as_ref().filter(|m| m.drag).map(|m| m.grabbed.unwrap_or(Handle::Centre));
-        let show = self.show_gizmo && !painting && self.modal.as_ref().is_none_or(|m| m.drag) && self.op.is_none() && self.loop_cut.is_none() && self.knife.is_none();
+        let show = self.show_gizmo && !painting && !rigging && self.modal.as_ref().is_none_or(|m| m.drag) && self.op.is_none() && self.loop_cut.is_none() && self.knife.is_none();
         if let Some(mut g) = show.then(|| self.gizmo(rect)).flatten() {
             // While dragging, keep showing the handle type that was grabbed.
             if let Some(m) = self.modal.as_ref().filter(|m| m.drag) {
@@ -1579,6 +1586,8 @@ impl App {
             })
         } else if self.knife.is_some() {
             Some("Knife: click edge to edge to cut   [Ctrl] middle of edge   [Enter/Right-click] finish   [Esc] cancel".to_string())
+        } else if rigging {
+            self.rig_hint()
         } else {
             None
         };
@@ -1609,6 +1618,9 @@ impl App {
         };
         painter.text(rect.left_bottom() + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, hint, font.clone(), Color32::from_gray(200));
         let mode = match self.sel_mode {
+            _ if self.rig.mode == crate::rig_ui::RigMode::Bones => "Bones",
+            _ if self.rig.mode == crate::rig_ui::RigMode::Weights => "Weights",
+            _ if self.rig.mode == crate::rig_ui::RigMode::Pose => "Pose mode",
             SelMode::Object => "Object mode",
             SelMode::Vertex => "Vertex mode",
             SelMode::Edge => "Edge mode",
@@ -1721,7 +1733,7 @@ fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 /// Parameter along the line `p + t*a` closest to a ray.
-fn line_param(p: Vec3, a: Vec3, (o, d): (Vec3, Vec3)) -> f32 {
+pub(crate) fn line_param(p: Vec3, a: Vec3, (o, d): (Vec3, Vec3)) -> f32 {
     let w = p - o;
     let (aa, ad, dd, aw, dw) = (a.dot(a), a.dot(d), d.dot(d), a.dot(w), d.dot(w));
     let denom = aa * dd - ad * ad;
@@ -1732,7 +1744,7 @@ fn line_param(p: Vec3, a: Vec3, (o, d): (Vec3, Vec3)) -> f32 {
 }
 
 /// Intersection of a ray with the plane through `p` with normal `n`.
-fn plane_hit(p: Vec3, n: Vec3, (o, d): (Vec3, Vec3)) -> Vec3 {
+pub(crate) fn plane_hit(p: Vec3, n: Vec3, (o, d): (Vec3, Vec3)) -> Vec3 {
     let denom = d.dot(n);
     if denom.abs() < 1e-6 {
         return p;

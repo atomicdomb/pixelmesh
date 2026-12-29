@@ -5,6 +5,7 @@ mod camera;
 mod open_files;
 mod paint;
 mod render;
+mod rig_ui;
 mod scene;
 mod sidebar;
 mod uv_editor;

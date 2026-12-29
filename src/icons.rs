@@ -33,9 +33,11 @@ pub enum Icon {
     FillHole,
     Knife,
     MakeFace,
+    Bone,
+    Pose,
 }
 
-pub const ALL: [Icon; 53] = [
+pub const ALL: [Icon; 55] = [
     Icon::Object, Icon::Vertex, Icon::Edge, Icon::Face,
     Icon::Click, Icon::BoxSelect, Icon::CircleSelect,
     Icon::Plane, Icon::Cube, Icon::Cylinder, Icon::Cone, Icon::Sphere,
@@ -47,6 +49,7 @@ pub const ALL: [Icon; 53] = [
     Icon::Pencil, Icon::Eraser, Icon::Fill, Icon::Picker, Icon::Line, Icon::Rect,
     Icon::Wand, Icon::Mirror, Icon::Apply, Icon::Unwrap,
     Icon::Subdivide, Icon::Bridge, Icon::FillHole, Icon::Knife, Icon::MakeFace,
+    Icon::Bone, Icon::Pose,
 ];
 
 /// A 16x16 scratch canvas with a few drawing helpers.
@@ -475,6 +478,22 @@ pub fn pixels(icon: Icon) -> Vec<u8> {
             c.f(11, 2, 13, 4, W);
             c.f(2, 11, 4, 13, W);
             c.f(11, 11, 13, 13, W);
+        }
+        Icon::Bone => {
+            // A bone: two joints with a shaft between them.
+            c.l(4, 11, 11, 4, W);
+            c.l(5, 11, 11, 5, W);
+            c.f(2, 10, 5, 13, O);
+            c.f(10, 2, 13, 5, O);
+        }
+        Icon::Pose => {
+            // A stick figure mid-stride.
+            c.f(7, 1, 9, 3, O);
+            c.l(8, 4, 8, 9, W);
+            c.l(8, 5, 4, 7, W);
+            c.l(8, 5, 12, 4, W);
+            c.l(8, 9, 5, 14, W);
+            c.l(8, 9, 12, 13, W);
         }
         Icon::Unwrap => {
             // A sheet with islands laid out on it.

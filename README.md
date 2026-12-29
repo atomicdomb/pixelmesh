@@ -493,6 +493,128 @@ click sets the foreground, right-click the background.
 
 Transparent pixels are cut out on the model and in the exported texture.
 
+## Rigging and animation
+
+The **RIG AND ANIMATION** card gives the active object a skeleton, skin
+weights and animation clips. They are saved in the .pmesh and exported in
+the FBX (see below). The three tiles are the three steps.
+
+### 1 Bones
+
+Click **1 Bones** and draw the skeleton straight onto the model. A front
+view (key **1**) is the easiest place to do it.
+
+| Action | Input |
+| --- | --- |
+| Draw a bone | drag on empty space, from the joint to the tip |
+| Grow a child from a bone | **Shift+drag** from it, or select it and **E** |
+| Move a bone end / a whole bone | drag the end / the shaft, or select and **G** |
+| Hold a move to an axis | **X** / **Y** / **Z** while moving |
+| Delete the selected bone | **X** |
+| Cancel | **Esc** or right-click |
+
+- A drawn bone starts **in the middle of the model** under the mouse, not
+  on its surface. Its parent is the nearest bone; change it with **Parent**.
+- A joint drawn or dragged close to the middle of the object **drops onto
+  the middle**, so a spine drawn by eye is exactly central.
+- The bone under the mouse lights up, and its end grows when that is what
+  a drag would grab. A dashed line shows a parent the bone does not touch.
+- The list shows the skeleton as a tree. Click a row to select the bone.
+- **Mirror bones** makes the other side: draw one arm and one leg, press
+  it, and every bone off to one side is named for its side (`Arm` becomes
+  `Arm.L`) and gets a mirrored partner (`Arm.R`). Press it again with a
+  bone selected to make the other side match that bone's side.
+  The mirror is the plane through the object's origin facing its own X
+  axis, the same one the Mirror X modifier uses.
+
+Moving, turning or resizing the object in object mode takes its skeleton
+and its animation with it.
+
+### 2 Weights
+
+Weights say which bones each vertex follows. Click **2 Weights**: the
+first time, every vertex is given to its nearest bone automatically.
+
+- **Rigid** - every vertex follows one bone. Parts move as solid pieces,
+  usually the right look for blocky models.
+- **Soft** - vertices near a joint are shared by two bones, so the mesh
+  bends there.
+- Both treat a separate piece of the mesh (an arm built as its own box) as
+  belonging to the bones that run inside it, so an arm bone does not grab
+  the side of the body next to it.
+
+Then paint what the automatic weights got wrong. Choose a bone (click it
+in the view or the list, or **Alt+click** the model to pick the bone that
+moves that spot) and paint over the vertices that should follow it.
+
+| Action | Input |
+| --- | --- |
+| Add to the chosen bone | paint |
+| Take away from it | **Ctrl**+paint, or the **Remove** switch |
+| Brush size | **[** and **]**, or the px field |
+
+- Dots show the chosen bone's hold: red follows it fully, green half, blue
+  a little. Small dark dots are vertices held by other bones; white rings
+  follow nothing.
+- **Strength** 1 gives a vertex to the bone at once. Lower values build up
+  a blend over several passes.
+- **Both sides** paints the mirrored vertex for the bone's partner at the
+  same time. **Front only** leaves vertices hidden behind the model alone.
+- **Mirror** (next to Rigid and Soft) copies one half's weights onto the
+  other, swapping left and right bones.
+- The number beside each bone in the list is how many vertices follow it.
+  A bone at 0 moves nothing, and the card says so.
+- For exact numbers, press Tab, select vertices, type a weight and press
+  **Assign**. **Select** picks the vertices that follow a bone.
+
+Weights survive modelling. Vertices that stay where they are keep their
+weights; a new vertex takes a blend of its nearest neighbours, so a loop
+cut through a limb lands between the weights on either side of it.
+
+### 3 Pose and animate
+
+Click **3 Pose**. A timeline opens under the 3D view; posing a bone makes
+a clip called Idle if there is none.
+
+| Action | Input |
+| --- | --- |
+| Turn a bone | drag it, or drag the part of the model it moves; or **R** |
+| Move / scale a bone | **G** / **S** |
+| Hold to an axis | **X** / **Y** / **Z** while turning, moving or scaling |
+| Use the bone's own axis | the same key again (Y runs along the bone: **R**, **Y**, **Y** twists it) |
+| Reset turn / move / scale | **Alt+R** / **Alt+G** / **Alt+S** |
+| Key the bone / every bone | **I** / **Shift+I** |
+| Delete the key | **Alt+I** |
+| Play or pause | **Space** |
+| Previous / next frame | **Left** / **Right** arrow, or click the strip |
+| Retime a key | drag its diamond (Shift: only the selected bone's key) |
+| Remove the keys on a frame | right-click its diamond |
+
+- **Auto-key** (on by default) writes a key at the current frame whenever
+  you change a pose. Turn it off to try poses without keeping them.
+- **Clips**: New, Copy, Delete, a name, a length in frames and a speed in
+  frames per second. Each clip becomes one animation in Unity.
+- **Ease**, per key: Linear, Smooth (eases out and in) or Stepped (holds,
+  then jumps). **All stepped** switches a whole clip.
+- **Copy pose / Paste / Paste mirrored**: paste works on any frame of any
+  clip; mirrored swaps left and right.
+
+### Mirror and array modifiers
+
+A rigged object keeps working with the modifiers on. The half made by
+**Mirror X** follows the bones of the other side: vertices mirrored from
+`Arm.L` follow `Arm.R`. Model half a character, draw half a skeleton,
+press Mirror bones, and both halves pose, animate and export. Copies made
+by Mirror Y / Z and by Array follow the same bones as the original.
+**Apply** bakes the copies with their weights.
+
+### What it does not do
+
+- Scaling along an axis (**S** then X / Y / Z) uses the object's axes, not
+  the bone's own. Exported bones have no rest rotation of their own either.
+  Neither matters for a Generic rig in Unity.
+- There is no inverse kinematics: limbs are posed bone by bone.
+
 ## FBX import
 
 File > Import FBX adds every mesh in the file to the scene as its own
@@ -509,8 +631,16 @@ Binary and ASCII FBX are both read.
 - If no texture is loaded yet, the file's diffuse / base-colour texture
   is used: embedded images directly, otherwise the referenced file if it
   can be found next to the FBX.
+- A skinned mesh brings its skeleton, its weights (the four strongest
+  bones per vertex) and every animation in the file as a clip. Poses are
+  sampled on each frame and straight runs thinned back to their end keys,
+  so curves and bone orientations from other programs play back the same
+  here; a clip made with curved easing arrives with a key on most frames.
+  Bone tips are worked out from the file's bone-axis convention, or read
+  back exactly from files this editor wrote.
 - Not imported: normals (the editor is flat-shaded), extra UV sets, vertex
-  colours, per-face material assignments, rigs and animation.
+  colours, per-face material assignments, blend shapes, and animation of
+  anything that is not a bone.
 
 ## FBX export
 
@@ -532,8 +662,18 @@ Export variants, in the File menu:
   `pixelmesh scene.pmesh --export out.fbx` or
   `pixelmesh tiles.fbx --export-groups folder`.
 
+Rigged objects are written with their skeleton (LimbNode bones), a skin
+with up to four bones per vertex, a bind pose and one animation take per
+clip name. Mirror and array copies are included, each with its weights. Keys are baked on every frame, so easing looks the same in any
+program. In Unity, select the imported file: the clips are listed under
+the Animation tab, and the Rig tab should stay on Generic.
+`cargo run --example fbx_info -- file.fbx` prints the bones, skins and
+clips found in a file.
+
 `cargo test` round-trips exports through the ufbx parser in strict mode and
-imports FBX files written by Blender (`tests/fixtures`).
+imports FBX files written by Blender (`tests/fixtures`), including a skinned,
+animated character whose deformed vertices are compared with the positions
+Blender computed for the same frames.
 
 ## UV extras
 
@@ -580,7 +720,9 @@ time spent building each frame to the terminal.
 - `src/mesh_ops.rs` - subdivide, bridge, fill, ray-to-UV and density look-ups (unit tested)
 - `src/scene.rs` - settings, autosave, recent files, hiding, export variants, reference images
 - `src/unwrap.rs` - automatic UV unwrap (unit tested)
-- `src/fbx.rs` - FBX writer
+- `src/fbx.rs` - FBX writer (meshes, skeletons, skins, animation)
+- `src/rig.rs` - bones, weights, poses, clips and skinning maths (unit tested)
+- `src/rig_ui.rs` - bone and pose tools, rig card, timeline
 - `src/fbx_import.rs` - FBX reader (via ufbx)
 - `src/app.rs` - state, menus, files
 - `src/sidebar.rs`, `src/icons.rs` - tool panel, theme and icons

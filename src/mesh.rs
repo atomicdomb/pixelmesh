@@ -316,6 +316,21 @@ impl Mesh {
         best
     }
 
+    /// Where a ray enters and leaves the mesh: the nearest and the farthest hit along it.
+    pub fn raycast_span(&self, origin: Vec3, dir: Vec3) -> Option<(f32, f32)> {
+        let mut span: Option<(f32, f32)> = None;
+        for (fi, f) in self.faces.iter().enumerate() {
+            for [a, b, c] in self.triangulate(fi) {
+                let (p0, p1, p2) = (self.positions[f.verts[a] as usize], self.positions[f.verts[b] as usize], self.positions[f.verts[c] as usize]);
+                // Both sides of every face count: the far side of the mesh faces away from the ray.
+                if let Some(t) = ray_triangle(origin, dir, p0, p1, p2).or_else(|| ray_triangle(origin, dir, p0, p2, p1)) {
+                    span = Some(span.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))));
+                }
+            }
+        }
+        span
+    }
+
     /// Grow a face set to everything connected to it through shared vertices.
     pub fn linked_faces(&self, seed: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut vert_faces: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -1041,9 +1056,16 @@ impl Mesh {
     /// normal. Vertices lying on the plane (within `eps`) are shared by both
     /// halves, so the seam is welded; faces lying wholly in the plane are not doubled.
     pub fn mirrored(&self, point: Vec3, normal: Vec3, eps: f32) -> Mesh {
+        self.mirrored_map(point, normal, eps).0
+    }
+
+    /// `mirrored`, also saying for each vertex of the result which vertex of this mesh it is
+    /// (the first ones) or is the reflection of (the ones added after them).
+    pub fn mirrored_map(&self, point: Vec3, normal: Vec3, eps: f32) -> (Mesh, Vec<u32>) {
         let n = normal.normalize_or_zero();
+        let mut sources: Vec<u32> = (0..self.positions.len() as u32).collect();
         if n == Vec3::ZERO {
-            return self.clone();
+            return (self.clone(), sources);
         }
         let mut out = self.clone();
         let twin: Vec<u32> = self.positions.iter().enumerate().map(|(i, &p)| {
@@ -1052,6 +1074,7 @@ impl Mesh {
                 i as u32
             } else {
                 out.positions.push(p - 2.0 * d * n);
+                sources.push(i as u32);
                 out.positions.len() as u32 - 1
             }
         }).collect();
@@ -1065,7 +1088,7 @@ impl Mesh {
                 uvs: face.uvs.iter().rev().copied().collect(),
             });
         }
-        out
+        (out, sources)
     }
 
     pub fn flip_faces(&mut self, faces: &BTreeSet<usize>) {

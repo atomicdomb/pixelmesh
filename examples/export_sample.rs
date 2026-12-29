@@ -20,7 +20,7 @@ fn main() {
     let objects = [
         FbxObject::baked("Crate", &cube),
         FbxObject::baked("Spike", &cone),
-        FbxObject { name: "Turned", mesh: &turned, origin, rotation },
+        FbxObject { name: "Turned", mesh: &turned, origin, rotation, rig: None },
     ];
 
     // 16x16 checker so UV orientation is visible after import.

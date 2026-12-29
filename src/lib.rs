@@ -4,5 +4,6 @@ pub mod icons;
 pub mod mesh;
 pub mod mesh_ops;
 pub mod pixels;
+pub mod rig;
 pub mod unwrap;
 pub mod xform;

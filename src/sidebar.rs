@@ -140,6 +140,7 @@ impl App {
             card(ui, "ADD MESH", |ui| self.add_card(ui));
             card(ui, "TRANSFORM", |ui| self.transform_card(ui));
             card(ui, "MODIFIERS", |ui| self.mirror_card(ui));
+            card(ui, "RIG AND ANIMATION", |ui| self.rig_card(ui));
             card(ui, "MESH", |ui| self.mesh_card(ui));
             card(ui, "UV MAPPING", |ui| self.uv_card(ui));
             card(ui, "TEXTURE", |ui| self.texture_card(ui, &ctx));

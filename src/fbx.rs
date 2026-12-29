@@ -28,12 +28,15 @@ pub struct FbxObject<'a> {
     pub origin: glam::Vec3,
     /// The object's orientation as XYZ Euler angles in degrees; written as the model's rotation.
     pub rotation: glam::Vec3,
+    /// Skeleton, skin weights and animation clips. With a rig the mesh is written in place
+    /// (origin and rotation are ignored): the bones are what move it.
+    pub rig: Option<&'a crate::rig::Rig>,
 }
 
 impl<'a> FbxObject<'a> {
     /// An object whose pivot is the world origin, with no rotation.
     pub fn baked(name: &'a str, mesh: &'a Mesh) -> Self {
-        FbxObject { name, mesh, origin: glam::Vec3::ZERO, rotation: glam::Vec3::ZERO }
+        FbxObject { name, mesh, origin: glam::Vec3::ZERO, rotation: glam::Vec3::ZERO, rig: None }
     }
 }
 
@@ -56,6 +59,8 @@ enum Prop {
     Raw(Vec<u8>),
     F64s(Vec<f64>),
     I32s(Vec<i32>),
+    I64s(Vec<i64>),
+    F32s(Vec<f32>),
 }
 
 struct Node {
@@ -158,6 +163,16 @@ impl Prop {
                 array_header(out, v.len(), 4);
                 v.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
             }
+            Prop::I64s(v) => {
+                out.push(b'l');
+                array_header(out, v.len(), 8);
+                v.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+            }
+            Prop::F32s(v) => {
+                out.push(b'f');
+                array_header(out, v.len(), 4);
+                v.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+            }
         }
     }
 }
@@ -201,14 +216,17 @@ const VIDEO_ID: i64 = 1_000_005;
 fn object_nodes(index: usize, obj: &FbxObject, scale: f32) -> (Node, Node) {
     let (geometry_id, model_id) = ids(index);
     let name = obj.name;
+    // A skinned mesh stays where it is; its bones carry it.
+    let rigged = obj.rig.is_some_and(|r| !r.is_empty());
+    let (obj_origin, obj_rotation) = if rigged { (glam::Vec3::ZERO, glam::Vec3::ZERO) } else { (obj.origin, obj.rotation) };
     // The file stores geometry relative to the model's pivot and orientation.
-    let to_local = crate::xform::euler_quat(obj.rotation).inverse();
+    let to_local = crate::xform::euler_quat(obj_rotation).inverse();
     let local = Mesh {
-        positions: obj.mesh.positions.iter().map(|&p| to_local * (p - obj.origin)).collect(),
+        positions: obj.mesh.positions.iter().map(|&p| to_local * (p - obj_origin)).collect(),
         faces: obj.mesh.faces.clone(),
     };
     let mesh = &local;
-    let origin = obj.origin * scale;
+    let origin = obj_origin * scale;
 
     // ---- geometry arrays
     let vertices: Vec<f64> = mesh.positions.iter().flat_map(|p| {
@@ -286,7 +304,7 @@ fn object_nodes(index: usize, obj: &FbxObject, scale: f32) -> (Node, Node) {
         .c(Node::leaf("Version", Prop::I32(232)))
         .c(Node::new("Properties70")
             .c(p70_vec("Lcl Translation", "Lcl Translation", "", "A", [origin.x as f64, origin.y as f64, origin.z as f64]))
-            .c(p70_vec("Lcl Rotation", "Lcl Rotation", "", "A", [obj.rotation.x as f64, obj.rotation.y as f64, obj.rotation.z as f64]))
+            .c(p70_vec("Lcl Rotation", "Lcl Rotation", "", "A", [obj_rotation.x as f64, obj_rotation.y as f64, obj_rotation.z as f64]))
             .c(p70_vec("Lcl Scaling", "Lcl Scaling", "", "A", [1.0; 3]))
             .c(p70_int("DefaultAttributeIndex", 0))
             .c(p70("InheritType", "enum", "", "", vec![Prop::I32(1)])))
@@ -296,6 +314,264 @@ fn object_nodes(index: usize, obj: &FbxObject, scale: f32) -> (Node, Node) {
         .c(Node::leaf("Culling", s("CullingOff")));
 
     (geometry, model)
+}
+
+// ------------------------------------------------------------- rigs
+
+/// FBX measures time in these units per second.
+const KTIME_SECOND: i64 = 46_186_158_000;
+
+fn matrix(m: glam::Affine3A) -> Prop {
+    Prop::F64s(glam::Mat4::from(m).to_cols_array().iter().map(|&x| x as f64).collect())
+}
+
+fn connect(kind: &str, child: i64, parent: i64) -> Node {
+    Node::new("C").p(s(kind)).p(Prop::I64(child)).p(Prop::I64(parent))
+}
+
+fn connect_prop(child: i64, parent: i64, property: &str) -> Node {
+    Node::new("C").p(s("OP")).p(Prop::I64(child)).p(Prop::I64(parent)).p(s(property))
+}
+
+/// Ids of the things one rigged object adds to the file.
+struct RigIds {
+    index: usize,
+}
+
+impl RigIds {
+    fn bone(&self, b: usize) -> i64 {
+        4_000_000_000 + (self.index as i64) * 100_000 + b as i64
+    }
+    fn attribute(&self, b: usize) -> i64 {
+        5_000_000_000 + (self.index as i64) * 100_000 + b as i64
+    }
+    fn cluster(&self, b: usize) -> i64 {
+        6_000_000_000 + (self.index as i64) * 100_000 + b as i64
+    }
+    fn skin(&self) -> i64 {
+        7_000_000 + self.index as i64
+    }
+    fn pose(&self) -> i64 {
+        8_000_000 + self.index as i64
+    }
+}
+
+/// What rigs add to the file, collected over all objects.
+#[derive(Default)]
+struct RigOutput {
+    objects: Vec<Node>,
+    connections: Vec<Node>,
+    /// Counts per object type, for the Definitions section.
+    counts: Vec<(&'static str, i32)>,
+    /// Frame rate of the first clip, for the scene's time settings.
+    fps: Option<f32>,
+}
+
+impl RigOutput {
+    fn count(&mut self, ty: &'static str, n: i32) {
+        match self.counts.iter_mut().find(|c| c.0 == ty) {
+            Some(c) => c.1 += n,
+            None => self.counts.push((ty, n)),
+        }
+    }
+}
+
+/// Bones, the skin that ties the mesh to them, and the bind pose.
+fn skeleton_nodes(index: usize, obj: &FbxObject, rig: &crate::rig::Rig, scale: f32, out: &mut RigOutput) {
+    let ids = RigIds { index };
+    let (geometry_id, model_id) = self::ids(index);
+    let vertex_count = obj.mesh.positions.len();
+    let mut pose = Node::new("Pose")
+        .p(Prop::I64(ids.pose()))
+        .p(name_class(obj.name, "Pose"))
+        .p(s("BindPose"))
+        .c(Node::leaf("Type", s("BindPose")))
+        .c(Node::leaf("Version", Prop::I32(100)))
+        .c(Node::leaf("NbPoseNodes", Prop::I32(rig.bones.len() as i32 + 1)))
+        .c(Node::new("PoseNode").c(Node::leaf("Node", Prop::I64(model_id))).c(Node::leaf("Matrix", matrix(glam::Affine3A::IDENTITY))));
+
+    for (b, bone) in rig.bones.iter().enumerate() {
+        let parent = bone.parent.filter(|&p| p < rig.bones.len() && p != b);
+        let offset = (bone.head - parent.map_or(glam::Vec3::ZERO, |p| rig.bones[p].head)) * scale;
+        let length = (bone.tail - bone.head).length() as f64 * scale as f64;
+        out.objects.push(Node::new("NodeAttribute")
+            .p(Prop::I64(ids.attribute(b)))
+            .p(name_class(&bone.name, "NodeAttribute"))
+            .p(s("LimbNode"))
+            .c(Node::new("Properties70").c(p70_double("Size", length.max(0.01))))
+            .c(Node::leaf("TypeFlags", s("Skeleton"))));
+        out.objects.push(Node::new("Model")
+            .p(Prop::I64(ids.bone(b)))
+            .p(name_class(&bone.name, "Model"))
+            .p(s("LimbNode"))
+            .c(Node::leaf("Version", Prop::I32(232)))
+            .c(Node::new("Properties70")
+                .c(p70_vec("Lcl Translation", "Lcl Translation", "", "A", [offset.x as f64, offset.y as f64, offset.z as f64]))
+                .c(p70_vec("Lcl Rotation", "Lcl Rotation", "", "A", [0.0; 3]))
+                .c(p70_vec("Lcl Scaling", "Lcl Scaling", "", "A", [1.0; 3]))
+                .c(p70_int("DefaultAttributeIndex", 0))
+                .c(p70("InheritType", "enum", "", "", vec![Prop::I32(1)]))
+                // FBX bones have no far end. Ours is kept as a user property (head to tail, in the
+                // editor's units) so a file opened here again shows the bones as they were drawn.
+                .c(p70_vec("PixelMeshTail", "Vector3D", "Vector", "U", [(bone.tail.x - bone.head.x) as f64, (bone.tail.y - bone.head.y) as f64, (bone.tail.z - bone.head.z) as f64])))
+            .c(Node::leaf("MultiLayer", Prop::I32(0)))
+            .c(Node::leaf("MultiTake", Prop::I32(0)))
+            .c(Node::leaf("Shading", Prop::Bool(true)))
+            .c(Node::leaf("Culling", s("CullingOff"))));
+        out.connections.push(connect("OO", ids.bone(b), parent.map_or(0, |p| ids.bone(p))));
+        out.connections.push(connect("OO", ids.attribute(b), ids.bone(b)));
+
+        // The bone at rest sits at its head with no turn.
+        let bind = glam::Affine3A::from_translation(bone.head * scale);
+        let (mut indexes, mut weights) = (Vec::new(), Vec::new());
+        for v in 0..vertex_count {
+            let influences = rig.weights.get(v).filter(|w| !w.is_empty());
+            let weight = match influences {
+                Some(list) => list.iter().find(|w| w.0 as usize == b).map_or(0.0, |w| w.1),
+                // A vertex nobody claimed rides on the first bone, so it does not collapse to the origin in an engine.
+                None => if b == 0 { 1.0 } else { 0.0 },
+            };
+            if weight > 0.0 {
+                indexes.push(v as i32);
+                weights.push(weight as f64);
+            }
+        }
+        let mut cluster = Node::new("Deformer")
+            .p(Prop::I64(ids.cluster(b)))
+            .p(name_class(&bone.name, "SubDeformer"))
+            .p(s("Cluster"))
+            .c(Node::leaf("Version", Prop::I32(100)))
+            .c(Node::new("UserData").p(s("")).p(s("")));
+        if !indexes.is_empty() {
+            cluster = cluster.c(Node::leaf("Indexes", Prop::I32s(indexes))).c(Node::leaf("Weights", Prop::F64s(weights)));
+        }
+        // Transform takes the mesh into the bone's space; TransformLink is the bone itself.
+        cluster = cluster.c(Node::leaf("Transform", matrix(bind.inverse()))).c(Node::leaf("TransformLink", matrix(bind)));
+        out.objects.push(cluster);
+        out.connections.push(connect("OO", ids.cluster(b), ids.skin()));
+        out.connections.push(connect("OO", ids.bone(b), ids.cluster(b)));
+        pose = pose.c(Node::new("PoseNode").c(Node::leaf("Node", Prop::I64(ids.bone(b)))).c(Node::leaf("Matrix", matrix(bind))));
+    }
+
+    out.objects.push(Node::new("Deformer")
+        .p(Prop::I64(ids.skin()))
+        .p(name_class(obj.name, "Deformer"))
+        .p(s("Skin"))
+        .c(Node::leaf("Version", Prop::I32(101)))
+        .c(Node::leaf("Link_DeformAcuracy", Prop::F64(50.0))));
+    out.connections.push(connect("OO", ids.skin(), geometry_id));
+    out.objects.push(pose);
+
+    let bones = rig.bones.len() as i32;
+    out.count("NodeAttribute", bones);
+    out.count("Model", bones);
+    out.count("Deformer", bones + 1);
+    out.count("Pose", 1);
+}
+
+/// Animation: one stack (take) per clip name, shared by every rig that has a clip of that name.
+/// Every frame is written out, so easing looks the same in any program that reads the file.
+fn animation_nodes(objects: &[FbxObject], scale: f32, out: &mut RigOutput) {
+    let mut names: Vec<&str> = Vec::new();
+    for rig in objects.iter().filter_map(|o| o.rig) {
+        for clip in &rig.clips {
+            if !names.contains(&clip.name.as_str()) {
+                names.push(&clip.name);
+            }
+        }
+    }
+    let mut next_id: i64 = 9_000_000_000;
+    let mut id = || {
+        next_id += 1;
+        next_id
+    };
+    for name in names {
+        let (stack_id, layer_id) = (id(), id());
+        let mut stop: i64 = 0;
+        let (mut curve_nodes, mut curves) = (0, 0);
+        for (index, obj) in objects.iter().enumerate() {
+            let Some(rig) = obj.rig else { continue };
+            let Some(clip) = rig.clips.iter().find(|c| c.name == name) else { continue };
+            let ids = RigIds { index };
+            let fps = clip.fps.max(1.0) as f64;
+            out.fps.get_or_insert(clip.fps.max(1.0));
+            let frames = clip.length.max(1);
+            let times: Vec<i64> = (0..=frames).map(|f| (f as f64 / fps * KTIME_SECOND as f64).round() as i64).collect();
+            stop = stop.max(*times.last().unwrap());
+            for (b, bone) in rig.bones.iter().enumerate() {
+                if clip.tracks.get(b).is_none_or(|t| t.is_empty()) {
+                    continue;
+                }
+                let parent = bone.parent.filter(|&p| p < rig.bones.len() && p != b);
+                let offset = bone.head - parent.map_or(glam::Vec3::ZERO, |p| rig.bones[p].head);
+                let poses: Vec<crate::rig::Pose> = (0..=frames).map(|f| clip.sample(b, f as f32)).collect();
+                // Euler angles, kept continuous from frame to frame so nothing spins the long way round.
+                let mut angles: Vec<glam::Vec3> = Vec::with_capacity(poses.len());
+                for pose in &poses {
+                    let mut e = crate::xform::quat_euler(pose.rot);
+                    if let Some(prev) = angles.last() {
+                        for k in 0..3 {
+                            e[k] += ((prev[k] - e[k]) / 360.0).round() * 360.0;
+                        }
+                    }
+                    angles.push(e);
+                }
+                let channels: [(&str, &str, Vec<glam::Vec3>); 3] = [
+                    ("T", "Lcl Translation", poses.iter().map(|p| (offset + p.pos) * scale).collect()),
+                    ("R", "Lcl Rotation", angles),
+                    ("S", "Lcl Scaling", poses.iter().map(|p| p.scale).collect()),
+                ];
+                for (short, property, values) in channels {
+                    let node_id = id();
+                    let first = values[0];
+                    out.objects.push(Node::new("AnimationCurveNode")
+                        .p(Prop::I64(node_id))
+                        .p(name_class(short, "AnimCurveNode"))
+                        .p(s(""))
+                        .c(Node::new("Properties70")
+                            .c(p70("d|X", "Number", "", "A", vec![Prop::F64(first.x as f64)]))
+                            .c(p70("d|Y", "Number", "", "A", vec![Prop::F64(first.y as f64)]))
+                            .c(p70("d|Z", "Number", "", "A", vec![Prop::F64(first.z as f64)]))));
+                    out.connections.push(connect("OO", node_id, layer_id));
+                    out.connections.push(connect_prop(node_id, ids.bone(b), property));
+                    curve_nodes += 1;
+                    for (axis, channel) in ["d|X", "d|Y", "d|Z"].into_iter().enumerate() {
+                        let curve_id = id();
+                        out.objects.push(Node::new("AnimationCurve")
+                            .p(Prop::I64(curve_id))
+                            .p(name_class("", "AnimCurve"))
+                            .p(s(""))
+                            .c(Node::leaf("Default", Prop::F64(first[axis] as f64)))
+                            .c(Node::leaf("KeyVer", Prop::I32(4008)))
+                            .c(Node::leaf("KeyTime", Prop::I64s(times.clone())))
+                            .c(Node::leaf("KeyValueFloat", Prop::F32s(values.iter().map(|v| v[axis]).collect())))
+                            // Linear between the baked frames (the flag set Blender writes for this).
+                            .c(Node::leaf("KeyAttrFlags", Prop::I32s(vec![24836])))
+                            .c(Node::leaf("KeyAttrDataFloat", Prop::F32s(vec![0.0, 0.0, 9.419_963e-30, 0.0])))
+                            .c(Node::leaf("KeyAttrRefCount", Prop::I32s(vec![times.len() as i32]))));
+                        out.connections.push(connect_prop(curve_id, node_id, channel));
+                        curves += 1;
+                    }
+                }
+            }
+        }
+        let time = |name: &str, t: i64| p70(name, "KTime", "Time", "", vec![Prop::I64(t)]);
+        out.objects.push(Node::new("AnimationStack")
+            .p(Prop::I64(stack_id))
+            .p(name_class(name, "AnimStack"))
+            .p(s(""))
+            .c(Node::new("Properties70")
+                .c(time("LocalStart", 0))
+                .c(time("LocalStop", stop))
+                .c(time("ReferenceStart", 0))
+                .c(time("ReferenceStop", stop))));
+        out.objects.push(Node::new("AnimationLayer").p(Prop::I64(layer_id)).p(name_class(name, "AnimLayer")).p(s("")));
+        out.connections.push(connect("OO", layer_id, stack_id));
+        out.count("AnimationStack", 1);
+        out.count("AnimationLayer", 1);
+        out.count("AnimationCurveNode", curve_nodes);
+        out.count("AnimationCurve", curves);
+    }
 }
 
 pub fn export_bytes(objects: &[FbxObject], opt: &FbxOptions) -> Vec<u8> {
@@ -328,6 +604,16 @@ pub fn export_bytes(objects: &[FbxObject], opt: &FbxOptions) -> Vec<u8> {
             .c(Node::new("C").p(s("OO")).p(Prop::I64(MATERIAL_ID)).p(Prop::I64(model_id)));
     }
     objects_node = objects_node.c(material);
+
+    let mut rigs = RigOutput::default();
+    for (i, obj) in objects.iter().enumerate() {
+        if let Some(rig) = obj.rig.filter(|r| !r.is_empty()) {
+            skeleton_nodes(i, obj, rig, opt.scale, &mut rigs);
+        }
+    }
+    animation_nodes(objects, opt.scale, &mut rigs);
+    objects_node.children.append(&mut rigs.objects);
+    connections.children.append(&mut rigs.connections);
 
     if let Some(tex) = &opt.texture {
         let tex_name = Path::new(tex.file_name).file_stem().and_then(|x| x.to_str()).unwrap_or("texture");
@@ -367,16 +653,23 @@ pub fn export_bytes(objects: &[FbxObject], opt: &FbxOptions) -> Vec<u8> {
     }
 
     let object_type = |ty: &str, count: i32| Node::new("ObjectType").p(s(ty)).c(Node::leaf("Count", Prop::I32(count)));
+    let extra = |ty: &str| rigs.counts.iter().find(|c| c.0 == ty).map_or(0, |c| c.1);
+    let rig_total: i32 = rigs.counts.iter().map(|c| c.1).sum();
     let mut definitions = Node::new("Definitions")
         .c(Node::leaf("Version", Prop::I32(100)))
-        .c(Node::leaf("Count", Prop::I32(2 + 2 * count + if has_tex { 2 } else { 0 })))
+        .c(Node::leaf("Count", Prop::I32(2 + 2 * count + if has_tex { 2 } else { 0 } + rig_total)))
         .c(object_type("GlobalSettings", 1))
         .c(object_type("Geometry", count))
-        .c(object_type("Model", count))
+        .c(object_type("Model", count + extra("Model")))
         .c(object_type("Material", 1));
     if has_tex {
         definitions = definitions.c(object_type("Texture", 1)).c(object_type("Video", 1));
     }
+    for &(ty, n) in rigs.counts.iter().filter(|c| c.0 != "Model" && c.1 > 0) {
+        definitions = definitions.c(object_type(ty, n));
+    }
+    // Scene frame rate: a custom rate taken from the first clip.
+    let fps = rigs.fps.unwrap_or(24.0) as f64;
 
     let creator = "pixelmesh 0.1";
     let top = vec![
@@ -412,7 +705,9 @@ pub fn export_bytes(objects: &[FbxObject], opt: &FbxOptions) -> Vec<u8> {
                 .c(p70_int("OriginalUpAxis", -1))
                 .c(p70_int("OriginalUpAxisSign", 1))
                 .c(p70_double("UnitScaleFactor", 100.0))
-                .c(p70_double("OriginalUnitScaleFactor", 100.0))),
+                .c(p70_double("OriginalUnitScaleFactor", 100.0))
+                .c(p70("TimeMode", "enum", "", "", vec![Prop::I32(14)]))
+                .c(p70_double("CustomFrameRate", fps))),
         Node::new("Documents")
             .c(Node::leaf("Count", Prop::I32(1)))
             .c(Node::new("Document")

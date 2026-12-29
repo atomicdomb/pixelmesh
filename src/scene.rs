@@ -386,9 +386,17 @@ impl App {
         let tex_name = self.texture.as_ref().and_then(|t| t.path.file_name().and_then(|n| n.to_str()).map(str::to_string));
         // Objects without faces would only produce empty nodes. Modifiers are applied in the exported geometry.
         let chosen: Vec<&crate::app::Object> = ids.iter().filter_map(|&i| self.objects.get(i)).filter(|o| !o.mesh.faces.is_empty()).collect();
-        let meshes: Vec<std::borrow::Cow<Mesh>> = chosen.iter().map(|o| o.display_mesh()).collect();
-        let objects: Vec<fbx::FbxObject> = chosen.iter().zip(&meshes)
-            .map(|(o, mesh)| fbx::FbxObject { name: &o.name, mesh, origin: o.origin, rotation: o.rotation })
+        // A rigged object goes out at rest, modifiers included, with the weights of every copy.
+        let baked: Vec<(std::borrow::Cow<Mesh>, Option<pixelmesh::rig::Rig>)> = chosen.iter().map(|o| {
+            if o.rig.is_empty() {
+                (o.display_mesh(), None)
+            } else {
+                let (mesh, weights) = o.modified();
+                (std::borrow::Cow::Owned(mesh), Some(pixelmesh::rig::Rig { weights, ..o.rig.clone() }))
+            }
+        }).collect();
+        let objects: Vec<fbx::FbxObject> = chosen.iter().zip(&baked)
+            .map(|(o, (mesh, rig))| fbx::FbxObject { name: &o.name, mesh, origin: o.origin, rotation: o.rotation, rig: rig.as_ref() })
             .collect();
         if objects.is_empty() {
             return Err("nothing to export: no faces".into());
